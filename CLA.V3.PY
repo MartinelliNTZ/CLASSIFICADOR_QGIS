@@ -41,12 +41,14 @@ from rasterio.windows import Window
 from rasterio.transform import rowcol
 import fiona
 from pyproj import CRS, Transformer
-from shapely.geometry import shape, mapping, Polygon
+from shapely.geometry import shape, mapping, Polygon, box
 from shapely.ops import transform as shp_transform
 from scipy.ndimage import (binary_opening, binary_closing, uniform_filter,
                            generic_filter)
 from scipy.interpolate import RBFInterpolator
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import cross_val_predict
+from sklearn.metrics import classification_report, accuracy_score
 import joblib
 from datetime import datetime
 from enum import Enum
@@ -95,15 +97,41 @@ class ChmMode(Enum):
 
 ROOT     = os.path.abspath(".")
 DATA_DIR = os.path.join(ROOT, "imaru")
-OUT_DIR  = os.path.join(ROOT, "saida_v6")
+OUT_DIR  = os.path.join(ROOT, "saida_v7_65pct")
 PROCESS_DIR = os.path.join(OUT_DIR, "PROCESS")
+BUFFER = 1.0  # metros para buffer de pontos
 
-# ── Shapefiles de treino ─────────────────────────────────────────────────────
-SHAPES = {
-    1: os.path.join(DATA_DIR, "solo.shp"),
-    2: os.path.join(DATA_DIR, "floresta.shp"),
+# ── CLASS_CONFIG: unifica shapefiles, nomes e limiares de confianca ──────────
+#   confidence = 0.0   -> sem limite (atribui sempre que for a classe argmax)
+#   confidence = 0.80  -> so atribui se probabilidade >= 80%
+#   classe 3 (outros)  -> fallback, sem shapefile nem threshold
+CLASS_CONFIG = {
+    1: {
+        "shp": os.path.join(DATA_DIR, "solo_pts.shp"),
+        "name": "solo",
+        "confidence": 0.65,       # solo: 65% de certeza minima
+    },
+    2: {
+        "shp": os.path.join(DATA_DIR, "floresta_pts.shp"),
+        "name": "floresta",
+        "confidence": 0.0,        # floresta: sem limite (0%)
+    },
+    3: {
+        "shp": None,
+        "name": "outros",
+        "confidence": None,       # fallback, nao se aplica
+    },
 }
-CLASS_NAMES = {1: "solo", 2: "floresta", 3: "outros"}
+
+# Variaveis derivadas para compatibilidade com o resto do codigo
+SHAPES       = {cid: cfg["shp"] for cid, cfg in CLASS_CONFIG.items() if cfg["shp"]}
+CLASS_NAMES  = {cid: cfg["name"] for cid, cfg in CLASS_CONFIG.items()}
+CLASS_CONFIDENCE = {cid: cfg["confidence"] for cid, cfg in CLASS_CONFIG.items()}
+
+# ── Buffer para shapefiles de ponto ──────────────────────────────────────────
+# Se a geometria do shapefile for Point, aplica um buffer quadrado (caixa)
+# de BUFFER_METROS metros de lado. Para Polygon, usa a geometria como esta.
+BUFFER_METROS = 1.0             # lado do quadrado (m) para buffer de pontos
 
 # ── Arquivos auxiliares de altimetria (None = nao usar) ──────────────────────
 MDS_PATH   = os.path.join(DATA_DIR, "MDS.tif")    # Modelo Digital de Superficie
@@ -125,7 +153,7 @@ RF_JOBS           = -1
 
 # ── Predicao ─────────────────────────────────────────────────────────────────
 TILE_SZ        = 2048
-CONF_THRESHOLD = 0.45
+SAVE_PROBA_TIFF = True          # salvar TIFFs de probabilidade (0-100%) por classe
 
 # ── CHM / auto_mdt ───────────────────────────────────────────────────────────
 SOLO_CONF_THRESH   = 0.75
@@ -186,23 +214,58 @@ def reproject_geom(geom, src_crs, dst_crs):
     t = Transformer.from_crs(src_crs, dst_crs, always_xy=True)
     return shp_transform(t.transform, geom)
 
+def inspect_shapefile(shp_path):
+    """Inspeciona um shapefile e retorna dict com informacoes."""
+    info = {"path": shp_path, "exists": os.path.exists(shp_path)}
+    if not info["exists"]:
+        return info
+    try:
+        with fiona.open(shp_path) as f:
+            info["crs"] = str(CRS.from_user_input(f.crs))
+            info["geom_type"] = f.schema.get("geometry", "Unknown")
+            info["num_features"] = len(f)
+    except Exception as e:
+        info["error"] = str(e)
+    return info
+
 def load_geoms(shp_path, tiff_crs):
+    """
+    Carrega geometrias de um shapefile.
+    Se o tipo for Point, aplica buffer quadrado de BUFFER_METROS ao redor de cada ponto.
+    """
     geoms = []
     with fiona.open(shp_path) as f:
         shp_crs = CRS.from_user_input(f.crs)
         reproj  = not shp_crs.equals(tiff_crs, ignore_axis_order=True)
+        schema_geom = f.schema.get("geometry", "Polygon").upper()
+        is_point = "POINT" in schema_geom
+
         for feat in f:
             raw = feat.get("geometry")
             if raw is None:
                 continue
             try:
-                g = shape(raw).buffer(0)
+                g = shape(raw)
             except Exception:
                 continue
             if g.is_empty or not g.is_valid:
                 continue
+
+            # Se for ponto, aplica buffer quadrado (box centrado no ponto)
+            # ANTES de buffer(0), para manter o tipo Point
+            if is_point:
+                half = BUFFER_METROS / 2.0
+                g = box(g.x - half, g.y - half, g.x + half, g.y + half)
+            else:
+                # Para Polygon/outros, usa buffer(0) para limpeza
+                g = g.buffer(0)
+
             if reproj:
                 g = reproject_geom(g, shp_crs, tiff_crs)
+
+            if g.is_empty or not g.is_valid:
+                continue
+
             geoms.append(g)
     return geoms
 
@@ -409,8 +472,8 @@ def _quick_spectral_classify(image_path, ref_transform, ref_shape, ref_crs,
                                    fill=0, dtype=np.uint8)
                 solo_mask = burned
 
-        solo_mask_path = os.path.join(PROCESS_DIR, "solo_mask_quickclass.tif")
-        save_tiff_1band(solo_mask.astype(np.float32), solo_mask_path, meta, transform, tiff_crs, nodata=0)
+                solo_mask_path = os.path.join(PROCESS_DIR, "solo_mask_quickclass.tif")
+                save_tiff_1band(solo_mask.astype(np.float32), solo_mask_path, meta, transform, tiff_crs, nodata=0)
 
         rng = np.random.default_rng(0)
         ys_s, xs_s = np.where(solo_mask == 1)
@@ -795,7 +858,7 @@ def train(image_path, alti):
     print(f"\n  Total: {len(X):,} amostras | {len(np.unique(y))} classes | "
           f"{X.shape[1]} features por pixel")
 
-    print("\n-" * 65)
+    print("\n" + "-" * 65)
     print("ETAPA 3: TREINO DO RANDOM FOREST")
     print("-" * 65)
 
@@ -806,6 +869,7 @@ def train(image_path, alti):
         class_weight="balanced",
         n_jobs=RF_JOBS,
         random_state=42,
+        oob_score=True,           # ativa OOB para precisao interna
     )
     print(f"  Treinando {RF_N_TREES} arvores...")
     clf.fit(X, y)
@@ -822,6 +886,24 @@ def train(image_path, alti):
         nm = all_names[i] if i < len(all_names) else f"feat_{i}"
         print(f"    {nm:12s}: {imp[i]:.4f}")
 
+    # Precisao OOB (Out-Of-Bag) por classe
+    print()
+    if hasattr(clf, "oob_score_") and clf.oob_score_ is not None:
+        print(f"  OOB Score (geral): {clf.oob_score_:.4f}")
+    if hasattr(clf, "oob_decision_function_") and clf.oob_decision_function_ is not None:
+        oob_pred = clf.classes_[clf.oob_decision_function_.argmax(axis=1)]
+        print(f"\n  Precisao por classe (OOB):")
+        print(f"  {'Classe':<15s} {'Amostras':>10s} {'Acertos':>10s} {'Precisao':>10s}")
+        for cid in sorted(np.unique(y)):
+            mask_c = (y == cid)
+            n_c = mask_c.sum()
+            hits = (oob_pred[mask_c] == cid).sum()
+            acc = hits / max(n_c, 1)
+            nome = CLASS_NAMES.get(cid, f"classe_{cid}")
+            print(f"  {nome:<15s} {n_c:>10,} {hits:>10,} {acc*100:>9.1f}%")
+        print(f"  {'TOTAL':<15s} {len(y):>10,} {(oob_pred == y).sum():>10,} {clf.oob_score_*100:>9.1f}%")
+    print()
+
     joblib.dump(clf, MODEL_PATH)
     meta_feat = {
         "chm_mode": CHM_MODE.value,
@@ -830,7 +912,7 @@ def train(image_path, alti):
         "has_chm": has_chm,
     }
     joblib.dump(meta_feat, MODEL_PATH + ".meta")
-    print(f"\n  Modelo salvo: {MODEL_PATH}")
+    print(f"  Modelo salvo: {MODEL_PATH}")
     return clf
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -838,7 +920,7 @@ def train(image_path, alti):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def predict(clf, image_path, alti):
-    print("\n-" * 65)
+    print("\n" + "-" * 65)
     print("ETAPA 4: PREDICAO EM TODA A IMAGEM")
     print("-" * 65)
 
@@ -856,10 +938,31 @@ def predict(clf, image_path, alti):
     pred_path = os.path.join(OUT_DIR, "classificado.tif")
     n_ty = (H + TILE_SZ - 1) // TILE_SZ
     n_tx = (W + TILE_SZ - 1) // TILE_SZ
+
+    # Se SAVE_PROBA_TIFF=True, prepara TIFFs de probabilidade (0-100%) por classe
+    proba_paths = {}
+    proba_datasets = {}
+    if SAVE_PROBA_TIFF:
+        proba_meta = {k: v for k, v in meta.items()
+                      if k not in ("count", "dtype", "nodata")}
+        proba_meta.update({"count": 1, "dtype": "uint8", "nodata": 0,
+                           "compress": "lzw"})
+        for cid, cname in CLASS_NAMES.items():
+            cname_clean = cname.replace("/", "_").replace(" ", "_")
+            p_path = os.path.join(OUT_DIR, f"probabilidade_{cname_clean}.tif")
+            proba_paths[cid] = p_path
+
     done  = 0
 
     with rasterio.open(image_path) as src:
         has_alpha = src.count >= 4
+
+        # Abre TIFFs de probabilidade (escrita sequencial por tile)
+        if SAVE_PROBA_TIFF:
+            for cid, p_path in proba_paths.items():
+                pd = rasterio.open(p_path, "w", **proba_meta)
+                proba_datasets[cid] = pd
+
         with rasterio.open(pred_path, "w", **out_meta) as dst:
             for ty in range(n_ty):
                 y0 = ty * TILE_SZ
@@ -893,10 +996,29 @@ def predict(clf, image_path, alti):
                     pred_flat = np.zeros(th * tw, dtype=np.uint8)
                     if mask.sum() > 0:
                         proba    = clf.predict_proba(flat[mask])
-                        max_prob = proba.max(axis=1)
                         pred_cls = clf.classes_[proba.argmax(axis=1)].astype(np.uint8)
-                        pred_cls[max_prob < CONF_THRESHOLD] = len(CLASS_NAMES)
+
+                        # Aplica limiares de confianca por classe (CLASS_CONFIDENCE)
+                        for cls_id, conf_thresh in CLASS_CONFIDENCE.items():
+                            if cls_id == 3 or conf_thresh is None or conf_thresh <= 0.0:
+                                continue
+                            cls_mask = (pred_cls == cls_id) & (proba[:, cls_id] < conf_thresh)
+                            pred_cls[cls_mask] = 3
+
                         pred_flat[mask] = pred_cls
+
+                        # Salva probabilidades (0-100%) para cada classe
+                        if SAVE_PROBA_TIFF:
+                            proba_full = np.zeros((th * tw, len(clf.classes_)), dtype=np.uint8)
+                            proba_full[mask] = (proba * 100).astype(np.uint8)
+                            for cid, pd in proba_datasets.items():
+                                # Mapeia o indice no proba para o class_id do CLASS_CONFIG
+                                cls_idx = np.where(clf.classes_ == cid)[0]
+                                if len(cls_idx) > 0:
+                                    band_data = proba_full[:, cls_idx[0]].reshape(th, tw)
+                                else:
+                                    band_data = np.zeros((th, tw), dtype=np.uint8)
+                                pd.write(band_data[np.newaxis], window=win)
 
                     dst.write(pred_flat.reshape(th, tw)[np.newaxis], window=win)
                     done += 1
@@ -905,7 +1027,15 @@ def predict(clf, image_path, alti):
                     print(f"\r  [{bar}] {pct:5.1f}%  ({done}/{n_ty*n_tx} tiles)",
                           end="", flush=True)
 
+    # Fecha TIFFs de probabilidade
+    for cid, pd in proba_datasets.items():
+        pd.close()
+
     print(f"\n  Salvo: {pred_path}")
+    if SAVE_PROBA_TIFF:
+        for cid, cname in CLASS_NAMES.items():
+            cname_clean = cname.replace("/", "_").replace(" ", "_")
+            print(f"  Probabilidade salva: {OUT_DIR}/probabilidade_{cname_clean}.tif")
     return pred_path
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -913,7 +1043,7 @@ def predict(clf, image_path, alti):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def vectorize(pred_path):
-    print("\n-" * 65)
+    print("\n" + "-" * 65)
     print("ETAPA 5: VETORIZACAO + LIMPEZA MORFOLOGICA")
     print("-" * 65)
 
@@ -1056,10 +1186,45 @@ if __name__ == "__main__":
     print(f"  SLOPE   : {SLOPE_PATH if file_exists(SLOPE_PATH) else '(nao encontrado)'}")
     print(f"  Modelo  : {'[novo treino]' if force_retrain else '[reutilizando salvo]'}")
     print(f"  RBF     : kernel={RBF_KERNEL}, pontos_max={MAX_SOLO_PTS_MDT}, block={MDT_INTERP_BLOCK}")
+    print(f"  BUFFER  : {BUFFER_METROS} m (para shapefiles de ponto)")
     print("=" * 65)
 
+    # Mostra configuracao das classes
+    print("\n  CLASS_CONFIG (limiares de confianca):")
+    for cid, cfg in CLASS_CONFIG.items():
+        nome = cfg["name"]
+        conf = cfg["confidence"]
+        shp  = cfg["shp"]
+        if shp:
+            shp_nome = os.path.basename(shp)
+        else:
+            shp_nome = "(fallback)"
+        if conf is not None:
+            conf_str = f"{conf*100:.0f}%"
+        else:
+            conf_str = "N/A"
+        print(f"    Classe {cid} ({nome}): shape={shp_nome}, confianca_minima={conf_str}")
+    print()
+
+    # Inspeciona shapefiles de treino
+    print("  Shapefiles de treino (inspecao):")
+    for cid, shp_path in SHAPES.items():
+        nome = CLASS_NAMES.get(cid, f"classe_{cid}")
+        info = inspect_shapefile(shp_path)
+        if not info.get("exists"):
+            print(f"    {nome:10s}: ARQUIVO NAO ENCONTRADO: {shp_path}")
+            continue
+        geom_type = info.get("geom_type", "Unknown")
+        num_feat  = info.get("num_features", "?")
+        crs_str   = info.get("crs", "?")
+        buffer_info = ""
+        if "POINT" in geom_type.upper():
+            buffer_info = f" -> buffer quadrado de {BUFFER_METROS}m"
+        print(f"    {nome:10s}: {num_feat:>6,} feicoes | tipo={geom_type} | EPSG={crs_str}{buffer_info}")
+    print()
+
     # Prepara altimetria
-    print("\n-" * 65)
+    print("\n" + "-" * 65)
     print("ETAPA 1: PREPARACAO DA ALTIMETRIA")
     print("-" * 65)
     alti = prepare_altimetry(image_path)
@@ -1087,11 +1252,27 @@ if __name__ == "__main__":
         print(f"  CHM gerado          ->  {CHM_PATH}")
     if CHM_MODE == ChmMode.AUTO_MDT and not file_exists(MDT_PATH):
         print(f"  MDT aproximado      ->  {MDT_APX_PATH}")
+    if SAVE_PROBA_TIFF:
+        print("  TIFFs probabilidade ->")
+        for cid, cname in CLASS_NAMES.items():
+            cname_clean = cname.replace("/", "_").replace(" ", "_")
+            print(f"      {cname}: {OUT_DIR}/probabilidade_{cname_clean}.tif")
     print()
     print("  Configuracoes aplicadas:")
     print(f"  * Poligonos < {MIN_AREA_M2} m2        -> REMOVIDOS")
     print(f"  * Buracos   < {HOLE_AREA_M2} m2        -> PREENCHIDOS")
-    print(f"  * Confianca < {CONF_THRESHOLD}          -> 'outros'")
+    print(f"  * Buffer p/ pontos   : {BUFFER_METROS} m")
+    print("  * Confianca por classe (CLASS_CONFIG):")
+    for cid, cfg in CLASS_CONFIG.items():
+        nome = cfg["name"]
+        conf = cfg["confidence"]
+        if conf is not None:
+            if conf > 0:
+                print(f"      {nome}: >= {conf*100:.0f}% de certeza (senao -> outros)")
+            else:
+                print(f"      {nome}: sem limite de certeza")
+        else:
+            print(f"      {nome}: classe fallback")
     print()
     print("  Para re-treinar: python CLA.V3.PY --retrain")
     print("=" * 65)
