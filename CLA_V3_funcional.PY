@@ -47,8 +47,6 @@ from scipy.ndimage import (binary_opening, binary_closing, uniform_filter,
                            generic_filter)
 from scipy.interpolate import RBFInterpolator
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import cross_val_predict
-from sklearn.metrics import classification_report, accuracy_score
 import joblib
 from datetime import datetime
 from enum import Enum
@@ -103,7 +101,7 @@ BUFFER = 1.0  # metros para buffer de pontos
 
 # ── CLASS_CONFIG: unifica shapefiles, nomes e limiares de confianca ──────────
 #   confidence = 0.0   -> sem limite (atribui sempre que for a classe argmax)
-#   confidence = 0.80  -> so atribui se probabilidade >= 80%
+#   confidence = 0.65  -> so atribui se probabilidade >= 65%
 #   classe 3 (outros)  -> fallback, sem shapefile nem threshold
 CLASS_CONFIG = {
     1: {
@@ -153,7 +151,7 @@ RF_JOBS           = -1
 
 # ── Predicao ─────────────────────────────────────────────────────────────────
 TILE_SZ        = 2048
-SAVE_PROBA_TIFF = True          # salvar TIFFs de probabilidade (0-100%) por classe
+SAVE_PROBA_TIFF = True          # salvar TIFFs de probabilidade (0-1) float32 por classe
 
 # ── CHM / auto_mdt ───────────────────────────────────────────────────────────
 SOLO_CONF_THRESH   = 0.75
@@ -939,18 +937,25 @@ def predict(clf, image_path, alti):
     n_ty = (H + TILE_SZ - 1) // TILE_SZ
     n_tx = (W + TILE_SZ - 1) // TILE_SZ
 
-    # Se SAVE_PROBA_TIFF=True, prepara TIFFs de probabilidade (0-100%) por classe
+    # Se SAVE_PROBA_TIFF=True, prepara TIFFs de probabilidade (float32 0.0-1.0) por classe
     proba_paths = {}
     proba_datasets = {}
     if SAVE_PROBA_TIFF:
         proba_meta = {k: v for k, v in meta.items()
                       if k not in ("count", "dtype", "nodata")}
-        proba_meta.update({"count": 1, "dtype": "uint8", "nodata": 0,
-                           "compress": "lzw"})
+        proba_meta.update({"count": 1, "dtype": "float32",
+                           "nodata": -9999.0, "compress": "lzw"})
         for cid, cname in CLASS_NAMES.items():
             cname_clean = cname.replace("/", "_").replace(" ", "_")
             p_path = os.path.join(OUT_DIR, f"probabilidade_{cname_clean}.tif")
             proba_paths[cid] = p_path
+
+    # Mapeia class_id -> indice da coluna em clf.classes_ e no proba
+    cls_to_proba_idx = {}
+    for cid in CLASS_CONFIDENCE:
+        matches = np.where(clf.classes_ == cid)[0]
+        if len(matches) > 0:
+            cls_to_proba_idx[cid] = matches[0]
 
     done  = 0
 
@@ -999,25 +1004,28 @@ def predict(clf, image_path, alti):
                         pred_cls = clf.classes_[proba.argmax(axis=1)].astype(np.uint8)
 
                         # Aplica limiares de confianca por classe (CLASS_CONFIDENCE)
+                        # Usa cls_to_proba_idx para mapear class_id -> coluna correta do proba
                         for cls_id, conf_thresh in CLASS_CONFIDENCE.items():
                             if cls_id == 3 or conf_thresh is None or conf_thresh <= 0.0:
                                 continue
-                            cls_mask = (pred_cls == cls_id) & (proba[:, cls_id] < conf_thresh)
+                            proba_col = cls_to_proba_idx.get(cls_id)
+                            if proba_col is None:
+                                continue
+                            cls_mask = (pred_cls == cls_id) & (proba[:, proba_col] < conf_thresh)
                             pred_cls[cls_mask] = 3
 
                         pred_flat[mask] = pred_cls
 
-                        # Salva probabilidades (0-100%) para cada classe
+                        # Salva probabilidades (float32 0.0-1.0) para cada classe
                         if SAVE_PROBA_TIFF:
-                            proba_full = np.zeros((th * tw, len(clf.classes_)), dtype=np.uint8)
-                            proba_full[mask] = (proba * 100).astype(np.uint8)
+                            proba_full = np.zeros((th * tw, len(clf.classes_)), dtype=np.float32)
+                            proba_full[mask] = proba
                             for cid, pd in proba_datasets.items():
-                                # Mapeia o indice no proba para o class_id do CLASS_CONFIG
-                                cls_idx = np.where(clf.classes_ == cid)[0]
-                                if len(cls_idx) > 0:
-                                    band_data = proba_full[:, cls_idx[0]].reshape(th, tw)
+                                proba_col = cls_to_proba_idx.get(cid)
+                                if proba_col is not None:
+                                    band_data = proba_full[:, proba_col].reshape(th, tw)
                                 else:
-                                    band_data = np.zeros((th, tw), dtype=np.uint8)
+                                    band_data = np.zeros((th, tw), dtype=np.float32)
                                 pd.write(band_data[np.newaxis], window=win)
 
                     dst.write(pred_flat.reshape(th, tw)[np.newaxis], window=win)
