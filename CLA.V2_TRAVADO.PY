@@ -95,8 +95,8 @@ CLASS_NAMES = {1: "solo", 2: "floresta", 3: "outros"}
 
 # ── Arquivos auxiliares de altimetria (None = não usar) ──────────────────────
 MDS_PATH   = os.path.join(DATA_DIR, "MDS.tif")    # Modelo Digital de Superfície
-MDT_PATH   = os.path.join(DATA_DIR, "mdt.tif")    # Modelo Digital de Terreno
-MDT_PATH   = None    # Modelo Digital de Terreno
+MDT_PATH   = os.path.join(DATA_DIR, "MDT.tif")    # Modelo Digital de Terreno
+#MDT_PATH   = None    # Modelo Digital de Terreno
 SLOPE_PATH = os.path.join(DATA_DIR, "slope.tif")  # Declividade (graus ou %)
 SLOPE_PATH = None  # Declividade (graus ou %)
 
