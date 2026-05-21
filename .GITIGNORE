@@ -28,3 +28,6 @@ venvi/
 *.laz
 *.lidata
 .venv/
+*.joblib
+*.h5
+*.meta

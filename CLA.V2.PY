@@ -67,7 +67,6 @@ def print(*args, **kwargs):
         txt = args[0]
         # Se começa com carriage return (barras de progresso)
         if txt.startswith("\r"):
-            # Remove o \r e coloca timestamp depois dele para manter comportamento de sobrescrita
             args = (txt,)
             _original_print(ts, *args, **kwargs)
             return
@@ -83,7 +82,8 @@ def print(*args, **kwargs):
 
 ROOT     = os.path.abspath(".")
 DATA_DIR = os.path.join(ROOT, "imaru")
-OUT_DIR  = os.path.join(ROOT, "saida_v2_altimetria")
+OUT_DIR  = os.path.join(ROOT, "saida_v2_altimetria2")
+PROCESS_DIR = os.path.join(OUT_DIR, "PROCESS")  # arquivos intermediarios de processo
 
 # ── Shapefiles de treino ─────────────────────────────────────────────────────
 SHAPES = {
@@ -109,7 +109,7 @@ SLOPE_PATH = None  # Declividade (graus ou %)
 # "off"      → sem CHM (só RGB)
 # "mds_mdt"  → CHM = MDS − MDT  (requer MDS_PATH e MDT_PATH)
 # "auto_mdt" → gera MDT aproximado via solo de alta confiança (requer MDS_PATH)
-CHM_MODE = "auto_mdt"
+CHM_MODE = "off"
 
 # ── Treino ───────────────────────────────────────────────────────────────────
 SAMPLES_PER_CLASS = 60_000
@@ -151,6 +151,7 @@ MDT_APX_PATH = os.path.join(OUT_DIR, "mdt_aproximado.tif")
 CHM_PATH     = os.path.join(OUT_DIR, "chm.tif")
 
 os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs(PROCESS_DIR, exist_ok=True)
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  UTILITÁRIOS
@@ -360,6 +361,8 @@ def _quick_spectral_classify(image_path, ref_transform, ref_shape, ref_crs,
     depois prediz toda a imagem e retorna:
       proba_solo [H, W]  — probabilidade de ser classe 1 (solo)
       classes    [H, W]  — rótulo 0/1 (1 = solo com alta confiança)
+
+    Salva arquivos intermediários em PROCESS_DIR.
     """
     print("  [auto_mdt] Classificação rápida inicial (solo de alta confiança)…")
 
@@ -378,6 +381,10 @@ def _quick_spectral_classify(image_path, ref_transform, ref_shape, ref_crs,
                                    out_shape=(H, W), transform=transform,
                                    fill=0, dtype=np.uint8)
                 solo_mask = burned
+
+        # Salva mascara de solo intermediaria
+        solo_mask_path = os.path.join(PROCESS_DIR, "solo_mask_quickclass.tif")
+        save_tiff_1band(solo_mask.astype(np.float32), solo_mask_path, meta, transform, tiff_crs, nodata=0)
 
         rng = np.random.default_rng(0)
         # Pontos de solo
@@ -463,6 +470,12 @@ def _quick_spectral_classify(image_path, ref_transform, ref_shape, ref_crs,
                       end="", flush=True)
 
     print()
+
+    # Salva proba_solo intermediaria
+    proba_path = os.path.join(PROCESS_DIR, "proba_solo_quickclass.tif")
+    save_tiff_1band(proba_solo, proba_path, meta, transform, tiff_crs, nodata=-1)
+    print(f"  [auto_mdt] Probabilidade de solo salva em: {proba_path}")
+
     return clf_q, proba_solo
 
 def build_approx_mdt(mds_arr, proba_solo, ref_transform, ref_shape,
@@ -472,6 +485,8 @@ def build_approx_mdt(mds_arr, proba_solo, ref_transform, ref_shape,
     2. Usa o valor MDS nesses pixels como pontos de controle do terreno
     3. Interpola uma superfície suave → MDT aproximado
     4. Suaviza com filtro de média
+
+    Salva arquivos intermediarios em PROCESS_DIR.
     """
     threshold = threshold or SOLO_CONF_THRESH
     max_pts   = max_pts   or MAX_SOLO_PTS_MDT
@@ -514,14 +529,22 @@ def build_approx_mdt(mds_arr, proba_solo, ref_transform, ref_shape,
     pts = np.column_stack([ys.astype(np.float64) / H,
                            xs.astype(np.float64) / W])
 
-    print(f"  [auto_mdt] Interpolando MDT aproximado ({H}×{W} px)…")
-    print(f"  [auto_mdt] Ajustando RBF com {len(pts):,} pontos de controle (isso pode levar vários minutos sem feedback de progresso…)")
+    # Salva pontos de controle como CSV para debug
+    pts_csv_path = os.path.join(PROCESS_DIR, "ground_control_points_mdt.csv")
+    np.savetxt(pts_csv_path,
+               np.column_stack([xs, ys, z_ctrl]),
+               delimiter=",", header="col_px,row_px,z_mds", fmt="%.4f")
+    print(f"  [auto_mdt] Pontos de controle salvos: {pts_csv_path}")
+
+    print(f"  [auto_mdt] Interpolando MDT aproximado ({H}x{W} px)...")
+    print(f"  [auto_mdt] Ajustando RBF com {len(pts):,} pontos de controle (isso pode levar varios minutos sem feedback de progresso...)")
     rbf = RBFInterpolator(pts, z_ctrl, kernel="thin_plate_spline",
                           smoothing=1.0)
-    print(f"  [auto_mdt] RBF ajustado. Iniciando interpolação em blocos {BLOCK}×{W}…")
+    print(f"  [auto_mdt] RBF ajustado.")
 
     # Grade alvo em blocos para não explodir a RAM
     BLOCK = 512
+    print(f"  [auto_mdt] Iniciando interpolacao em blocos {BLOCK}x{W}...")
     mdt_out = np.zeros((H, W), dtype=np.float32)
     for r0 in range(0, H, BLOCK):
         r1 = min(r0 + BLOCK, H)
@@ -531,12 +554,12 @@ def build_approx_mdt(mds_arr, proba_solo, ref_transform, ref_shape,
         grid_pts = np.column_stack([rr.ravel(), cc.ravel()])
         mdt_out[r0:r1, :] = rbf(grid_pts).reshape(r1 - r0, W).astype(np.float32)
         pct = 100 * r1 / H
-        print(f"\r    interpolação: {pct:5.1f}%", end="", flush=True)
+        print(f"\r    interpolacao: {pct:5.1f}%", end="", flush=True)
 
     print()
 
     # Suavização
-    print(f"  [auto_mdt] Suavizando MDT (janela {smooth_win}×{smooth_win})…")
+    print(f"  [auto_mdt] Suavizando MDT (janela {smooth_win}x{smooth_win})...")
     mdt_out = uniform_filter(mdt_out, size=smooth_win)
 
     return mdt_out.astype(np.float32)
@@ -568,13 +591,13 @@ def prepare_altimetry(image_path):
     result = dict(mds_arr=None, mdt_arr=None, slope_arr=None, chm_arr=None)
 
     if CHM_MODE == "off":
-        print("  CHM_MODE='off' → sem altimetria.")
+        print("  CHM_MODE='off' -> sem altimetria.")
         return result
 
     # ── Lê MDS ───────────────────────────────────────────────────────────────
     if not file_exists(MDS_PATH):
         if CHM_MODE in ("mds_mdt", "auto_mdt"):
-            print("  AVISO: MDS_PATH não encontrado — CHM desativado.")
+            print("  AVISO: MDS_PATH nao encontrado - CHM desativado.")
             return result
     else:
         print(f"  Lendo MDS: {MDS_PATH}")
@@ -592,16 +615,16 @@ def prepare_altimetry(image_path):
     # ── Cenário mds_mdt: MDT fornecido pelo usuário ──────────────────────────
     if CHM_MODE == "mds_mdt":
         if not file_exists(MDT_PATH):
-            print("  AVISO: CHM_MODE='mds_mdt' mas MDT_PATH não encontrado.")
+            print("  AVISO: CHM_MODE='mds_mdt' mas MDT_PATH nao encontrado.")
             return result
         print(f"  Lendo MDT: {MDT_PATH}")
         mdt = read_aux_band(MDT_PATH, transform, ref_shape, tiff_crs)
         result["mdt_arr"] = mdt
-        print("  Calculando CHM = max(0, MDS − MDT)…")
+        print("  Calculando CHM = max(0, MDS - MDT)...")
         result["chm_arr"] = build_chm_from_mds_mdt(mds, mdt)
         chm = result["chm_arr"]
-        print(f"  CHM — min:{np.nanmin(chm):.2f} m  max:{np.nanmax(chm):.2f} m  "
-              f"média:{np.nanmean(chm):.2f} m")
+        print(f"  CHM - min:{np.nanmin(chm):.2f} m  max:{np.nanmax(chm):.2f} m  "
+              f"media:{np.nanmean(chm):.2f} m")
         save_tiff_1band(chm, CHM_PATH, meta, transform, tiff_crs, nodata=-9999)
         _print_chm_stats(chm)
         return result
@@ -610,24 +633,24 @@ def prepare_altimetry(image_path):
     if CHM_MODE == "auto_mdt":
         # Verifica se tem MDT externo; se tiver, usa direto
         if file_exists(MDT_PATH):
-            print(f"  MDT externo encontrado: {MDT_PATH} — usando em vez de gerar.")
+            print(f"  MDT externo encontrado: {MDT_PATH} - usando em vez de gerar.")
             mdt = read_aux_band(MDT_PATH, transform, ref_shape, tiff_crs)
         else:
-            print("  CHM_MODE='auto_mdt' → gerando MDT aproximado via solo…")
+            print("  CHM_MODE='auto_mdt' -> gerando MDT aproximado via solo...")
             _, proba_solo = _quick_spectral_classify(image_path, transform,
                                                      ref_shape, tiff_crs)
             if proba_solo is None:
-                print("  AVISO: falha na classificação rápida — CHM desativado.")
+                print("  AVISO: falha na classificacao rapida - CHM desativado.")
                 return result
             mdt = build_approx_mdt(mds, proba_solo, transform, ref_shape)
             save_tiff_1band(mdt, MDT_APX_PATH, meta, transform, tiff_crs, nodata=-9999)
 
         result["mdt_arr"] = mdt
-        print("  Calculando CHM = max(0, MDS − MDT_aprox)…")
+        print("  Calculando CHM = max(0, MDS - MDT_aprox)...")
         chm = build_chm_from_mds_mdt(mds, mdt)
         result["chm_arr"] = chm
-        print(f"  CHM — min:{np.nanmin(chm):.2f} m  max:{np.nanmax(chm):.2f} m  "
-              f"média:{np.nanmean(chm):.2f} m")
+        print(f"  CHM - min:{np.nanmin(chm):.2f} m  max:{np.nanmax(chm):.2f} m  "
+              f"media:{np.nanmean(chm):.2f} m")
         save_tiff_1band(chm, CHM_PATH, meta, transform, tiff_crs, nodata=-9999)
         _print_chm_stats(chm)
         return result
@@ -636,24 +659,24 @@ def prepare_altimetry(image_path):
 
 def _print_chm_stats(chm_arr):
     valid = chm_arr[~np.isnan(chm_arr)]
-    print("  Distribuição de alturas (CHM):")
+    print("  Distribuicao de alturas (CHM):")
     for label, (lo, hi) in CHM_INFO.items():
         n = int(((valid >= lo) & (valid < hi)).sum())
         pct = 100 * n / max(len(valid), 1)
-        print(f"    {label:12s} ({lo:.1f}–{hi:.1f} m): {n:>10,} px  ({pct:.1f}%)")
+        print(f"    {label:12s} ({lo:.1f}-{hi:.1f} m): {n:>10,} px  ({pct:.1f}%)")
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  ETAPA 2 — TREINO
 # ═════════════════════════════════════════════════════════════════════════════
 
 def train(image_path, alti):
-    print("─" * 65)
-    print("ETAPA 2: EXTRAÇÃO DE AMOSTRAS DE TREINO")
-    print("─" * 65)
+    print("-" * 65)
+    print("ETAPA 2: EXTRACAO DE AMOSTRAS DE TREINO")
+    print("-" * 65)
 
     meta, tiff_crs, transform, H, W = tiff_info(image_path)
     res_m = abs(transform.a)
-    print(f"  TIFF : {H:,} × {W:,} px  |  resolução ≈ {res_m*100:.1f} cm/px")
+    print(f"  TIFF : {H:,} x {W:,} px  |  resolucao ~ {res_m*100:.1f} cm/px")
 
     has_mds   = alti["mds_arr"]   is not None
     has_slope = alti["slope_arr"] is not None
@@ -670,11 +693,11 @@ def train(image_path, alti):
     for cid, shp_path in SHAPES.items():
         cname = CLASS_NAMES.get(cid, f"classe_{cid}")
         if not os.path.exists(shp_path):
-            print(f"  [AVISO] {shp_path} não encontrado, pulando.")
+            print(f"  [AVISO] {shp_path} nao encontrado, pulando.")
             continue
         geoms = load_geoms(shp_path, tiff_crs)
         if not geoms:
-            print(f"  [AVISO] Nenhuma geometria válida em {cname}.")
+            print(f"  [AVISO] Nenhuma geometria valida em {cname}.")
             continue
         burned = rasterize(
             [(g, cid) for g in geoms],
@@ -718,7 +741,7 @@ def train(image_path, alti):
                     lx = np.clip(xs_s[sel] - x0, 0, w - 1)
                     block_feats = ft_spec[ly, lx]
 
-                    # Adiciona features altimétricas
+                    # Adiciona features altimetricas
                     mds_t   = alti["mds_arr"][y0:y0+h, x0:x0+w]   if has_mds   else None
                     slope_t = alti["slope_arr"][y0:y0+h, x0:x0+w] if has_slope else None
                     chm_t   = alti["chm_arr"][y0:y0+h, x0:x0+w]   if has_chm   else None
@@ -736,19 +759,19 @@ def train(image_path, alti):
             y_c = np.full(len(X_c), cid, dtype=np.int32)
             X_all.append(X_c)
             y_all.append(y_c)
-            print(f"  {cname}: {len(X_c):,} amostras ✓")
+            print(f"  {cname}: {len(X_c):,} amostras OK")
 
     if not X_all:
-        raise RuntimeError("Nenhuma amostra extraída.")
+        raise RuntimeError("Nenhuma amostra extraida.")
 
     X = np.vstack(X_all)
     y = np.concatenate(y_all)
     print(f"\n  Total: {len(X):,} amostras | {len(np.unique(y))} classes | "
           f"{X.shape[1]} features por pixel")
 
-    print("\n─" * 65)
+    print("\n-" * 65)
     print("ETAPA 3: TREINO DO RANDOM FOREST")
-    print("─" * 65)
+    print("-" * 65)
 
     clf = RandomForestClassifier(
         n_estimators=RF_N_TREES,
@@ -758,7 +781,7 @@ def train(image_path, alti):
         n_jobs=RF_JOBS,
         random_state=42,
     )
-    print(f"  Treinando {RF_N_TREES} árvores…")
+    print(f"  Treinando {RF_N_TREES} arvores...")
     clf.fit(X, y)
 
     # Nomes das features
@@ -775,7 +798,7 @@ def train(image_path, alti):
         print(f"    {nm:12s}: {imp[i]:.4f}")
 
     joblib.dump(clf, MODEL_PATH)
-    # Salva metadados das features para predição
+    # Salva metadados das features para predicao
     meta_feat = {"has_mds": has_mds, "has_slope": has_slope, "has_chm": has_chm}
     joblib.dump(meta_feat, MODEL_PATH + ".meta")
     print(f"\n  Modelo salvo: {MODEL_PATH}")
@@ -786,9 +809,9 @@ def train(image_path, alti):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def predict(clf, image_path, alti):
-    print("\n─" * 65)
-    print("ETAPA 4: PREDIÇÃO EM TODA A IMAGEM")
-    print("─" * 65)
+    print("\n-" * 65)
+    print("ETAPA 4: PREDICAO EM TODA A IMAGEM")
+    print("-" * 65)
 
     meta, _, transform, H, W = tiff_info(image_path)
 
@@ -849,7 +872,7 @@ def predict(clf, image_path, alti):
                     dst.write(pred_flat.reshape(th, tw)[np.newaxis], window=win)
                     done += 1
                     pct = 100 * done / (n_ty * n_tx)
-                    bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
+                    bar = "#" * int(pct / 5) + "." * (20 - int(pct / 5))
                     print(f"\r  [{bar}] {pct:5.1f}%  ({done}/{n_ty*n_tx} tiles)",
                           end="", flush=True)
 
@@ -861,9 +884,9 @@ def predict(clf, image_path, alti):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def vectorize(pred_path):
-    print("\n─" * 65)
-    print("ETAPA 5: VETORIZAÇÃO + LIMPEZA MORFOLÓGICA")
-    print("─" * 65)
+    print("\n-" * 65)
+    print("ETAPA 5: VETORIZACAO + LIMPEZA MORFOLOGICA")
+    print("-" * 65)
 
     vec_dir = os.path.join(OUT_DIR, "vetores")
     os.makedirs(vec_dir, exist_ok=True)
@@ -878,12 +901,12 @@ def vectorize(pred_path):
     min_px       = max(1, int(MIN_AREA_M2  / px_area))
     min_hole_px  = max(1, int(HOLE_AREA_M2 / px_area))
 
-    print(f"  Resolução: {res_m*100:.1f} cm/px")
-    print(f"  Polígonos mínimos : {MIN_AREA_M2} m² = {min_px} px")
-    print(f"  Buracos mínimos   : {HOLE_AREA_M2} m² = {min_hole_px} px\n")
+    print(f"  Resolucao: {res_m*100:.1f} cm/px")
+    print(f"  Poligonos minimos : {MIN_AREA_M2} m2 = {min_px} px")
+    print(f"  Buracos minimos   : {HOLE_AREA_M2} m2 = {min_hole_px} px\n")
 
     total_px = int((data > 0).sum())
-    print("  Distribuição das classes preditas:")
+    print("  Distribuicao das classes preditas:")
     for cid, cname in CLASS_NAMES.items():
         n   = int((data == cid).sum())
         pct = 100 * n / max(total_px, 1)
@@ -911,7 +934,7 @@ def vectorize(pred_path):
         mask = mb.astype(np.uint8)
 
         if mask.sum() == 0:
-            print(f"  {cname}: sem pixels após limpeza.")
+            print(f"  {cname}: sem pixels apos limpeza.")
             continue
 
         raw_polys = [shape(gd) for gd, v in rio_shapes(mask, mask=mask,
@@ -936,7 +959,7 @@ def vectorize(pred_path):
                 polys.append(p)
 
         if not polys:
-            print(f"  {cname}: todos os polígonos abaixo de {MIN_AREA_M2} m².")
+            print(f"  {cname}: todos os poligonos abaixo de {MIN_AREA_M2} m2.")
             continue
 
         tol   = res_m * 0.5
@@ -974,11 +997,11 @@ def vectorize(pred_path):
         total_poligonos += len(feats)
         total_area      += class_ha
 
-        print(f"  {cname}: {len(feats):>6,} polígonos  |  {class_ha:.2f} ha")
-        if small_removed: print(f"    → {small_removed} pequenos removidos")
-        if holes_removed: print(f"    → {holes_removed} buracos preenchidos")
+        print(f"  {cname}: {len(feats):>6,} poligonos  |  {class_ha:.2f} ha")
+        if small_removed: print(f"    -> {small_removed} pequenos removidos")
+        if holes_removed: print(f"    -> {holes_removed} buracos preenchidos")
 
-    print(f"\n  RESUMO: {total_poligonos:,} polígonos  |  {total_area:.2f} ha mapeados")
+    print(f"\n  RESUMO: {total_poligonos:,} poligonos  |  {total_area:.2f} ha mapeados")
     print(f"  Vetores em: {vec_dir}")
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -990,51 +1013,51 @@ if __name__ == "__main__":
     force_retrain = "--retrain" in sys.argv or not os.path.exists(MODEL_PATH)
 
     print("=" * 65)
-    print("  CLASSIFICADOR DE USO DO SOLO — RF + Altimetria")
+    print("  CLASSIFICADOR DE USO DO SOLO - RF + Altimetria")
     print("=" * 65)
     print(f"  Imagem  : {image_path}")
-    print(f"  Saída   : {OUT_DIR}")
+    print(f"  Saida   : {OUT_DIR}")
     print(f"  CHM_MODE: {CHM_MODE}")
-    print(f"  MDS     : {MDS_PATH   if file_exists(MDS_PATH)   else '(não encontrado)'}")
-    print(f"  MDT     : {MDT_PATH   if file_exists(MDT_PATH)   else '(não encontrado)'}")
-    print(f"  SLOPE   : {SLOPE_PATH if file_exists(SLOPE_PATH) else '(não encontrado)'}")
+    print(f"  MDS     : {MDS_PATH   if file_exists(MDS_PATH)   else '(nao encontrado)'}")
+    print(f"  MDT     : {MDT_PATH   if file_exists(MDT_PATH)   else '(nao encontrado)'}")
+    print(f"  SLOPE   : {SLOPE_PATH if file_exists(SLOPE_PATH) else '(nao encontrado)'}")
     print(f"  Modelo  : {'[novo treino]' if force_retrain else '[reutilizando salvo]'}")
     print("=" * 65)
 
-    # ── Prepara altimetria (pode gerar MDT aproximado) ───────────────────────
-    print("\n─" * 65)
-    print("ETAPA 1: PREPARAÇÃO DA ALTIMETRIA")
-    print("─" * 65)
+    # Prepara altimetria (pode gerar MDT aproximado)
+    print("\n-" * 65)
+    print("ETAPA 1: PREPARACAO DA ALTIMETRIA")
+    print("-" * 65)
     alti = prepare_altimetry(image_path)
 
-    # ── Treino ou carga do modelo ─────────────────────────────────────────────
+    # Treino ou carga do modelo
     if force_retrain:
         clf = train(image_path, alti)
     else:
         print(f"\n  Carregando modelo: {MODEL_PATH}")
-        print("  (use --retrain para forçar novo treino)")
+        print("  (use --retrain para forcar novo treino)")
         clf = joblib.load(MODEL_PATH)
 
-    # ── Predição ──────────────────────────────────────────────────────────────
+    # Predicao
     pred_path = predict(clf, image_path, alti)
 
-    # ── Vetorização ───────────────────────────────────────────────────────────
+    # Vetorizacao
     vectorize(pred_path)
 
     print("\n" + "=" * 65)
-    print("  PIPELINE CONCLUÍDO")
+    print("  PIPELINE CONCLUIDO")
     print("=" * 65)
-    print(f"  TIFF classificado   →  {OUT_DIR}/classificado.tif")
-    print(f"  Vetores por classe  →  {OUT_DIR}/vetores/classe_<nome>.shp")
+    print(f"  TIFF classificado   ->  {OUT_DIR}/classificado.tif")
+    print(f"  Vetores por classe  ->  {OUT_DIR}/vetores/classe_<nome>.shp")
     if CHM_MODE != "off":
-        print(f"  CHM gerado          →  {CHM_PATH}")
+        print(f"  CHM gerado          ->  {CHM_PATH}")
     if CHM_MODE == "auto_mdt" and not file_exists(MDT_PATH):
-        print(f"  MDT aproximado      →  {MDT_APX_PATH}")
+        print(f"  MDT aproximado      ->  {MDT_APX_PATH}")
     print()
-    print("  Configurações aplicadas:")
-    print(f"  • Polígonos < {MIN_AREA_M2} m²       → REMOVIDOS")
-    print(f"  • Buracos   < {HOLE_AREA_M2} m²       → PREENCHIDOS")
-    print(f"  • Confiança < {CONF_THRESHOLD}         → 'outros'")
+    print("  Configuracoes aplicadas:")
+    print(f"  * Poligonos < {MIN_AREA_M2} m2        -> REMOVIDOS")
+    print(f"  * Buracos   < {HOLE_AREA_M2} m2        -> PREENCHIDOS")
+    print(f"  * Confianca < {CONF_THRESHOLD}          -> 'outros'")
     print()
     print("  Para re-treinar com novo CHM: python classificador_rf_v2.py --retrain")
     print("=" * 65)
