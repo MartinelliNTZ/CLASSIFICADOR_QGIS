@@ -100,8 +100,8 @@ class ChmMode(Enum):
 # ═════════════════════════════════════════════════════════════════════════════
 
 ROOT = os.path.abspath(".")
-DATA_DIR = os.path.join(r"D:\teste\vision\dados5")
-OUT_DIR = os.path.join(ROOT, "santamaria")
+DATA_DIR = os.path.join(r"D:\TESTES_PYTHON\CLASSIFICADOR_QGIS\stama2")
+OUT_DIR = os.path.join(ROOT, "stama_2_v3")
 PROCESS_DIR = os.path.join(OUT_DIR, "PROCESS")
 BUFFER = 1.0  # metros para buffer de pontos
 
@@ -110,27 +110,27 @@ BUFFER = 1.0  # metros para buffer de pontos
 #   confidence = 0.65  -> so atribui se probabilidade >= 65%
 #   classe 3 (outros)  -> fallback, sem shapefile nem threshold
 CLASS_CONFIG = {
-    0: {
+    1: {
         "shp": os.path.join(DATA_DIR, "solo.shp"),
         "name": "solo",
-        "confidence": 0.65,  # solo: 65% de certeza minima
+        "confidence": 0.0,  # solo: 65% de certeza minima
     },
-    1: {
+    2: {
         "shp": os.path.join(DATA_DIR, "palhada.shp"),
         "name": "palhada",
         "confidence": 0.0,  # palhada: sem limite (0%)
     },
-    2: {
+    3: {
         "shp": os.path.join(DATA_DIR, "floresta.shp"),
         "name": "floresta",
         "confidence": 0.0,  # floresta: sem limite (0%)
     },
-        3: {
+    4: {
         "shp": os.path.join(DATA_DIR, "daninhas.shp"),
         "name": "daninhas",
-        "confidence": 0.0,       # solo: 65% de certeza minima
+        "confidence": 0.0,  # solo: 65% de certeza minima
     },
-    4: {
+    5: {
         "shp": None,
         "name": "outros",
         "confidence": None,  # fallback, nao se aplica
